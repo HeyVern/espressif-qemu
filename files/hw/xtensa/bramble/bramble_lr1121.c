@@ -446,7 +446,7 @@ static void lr_execute(BrambleLr1121State *s)
     case LR_SET_TX:
         s->mode = LR_MODE_TX;
         if (s->tx_len > 0) {
-            emulink_send_tx(s->buffer, s->tx_len, s->freq_mhz, s->freq_khz, s->sf, s->bw_hz, s->cr, s->power);
+            emulink_send_tx(s->buffer, s->tx_len, s->freq_mhz, s->freq_khz, s->sf, s->bw_hz, s->cr, s->power, 0);
         }
         break;
     case LR_SET_CAD:

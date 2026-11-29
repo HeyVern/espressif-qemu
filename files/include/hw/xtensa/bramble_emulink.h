@@ -28,9 +28,10 @@ int emulink_on(const char *type, emulink_handler_t fn, void *ctx);
 int emulink_write(const char *s, size_t len);
 
 /* Emit a `tx`: PHY bytes base64-encoded, plus the latched modulation params
- * (freq MHz, sf, bw Hz, cr, power dBm). No-op if the link is not connected. */
+ * (freq MHz, sf, bw Hz, cr, power dBm, preamble symbols; 0 = unknown, left out).
+ * No-op if the link is not connected. */
 int emulink_send_tx(const uint8_t *payload, unsigned len, int freq_mhz, uint32_t freq_khz,
-                    int sf, int bw_hz, int cr, int power);
+                    int sf, int bw_hz, int cr, int power, int preamble);
 
 /* Emit an `fb`: the resolved 1bpp logical framebuffer base64-encoded, plus the
  * refresh kind ("full"/"partial") and busy duration, matching display_virt.c's

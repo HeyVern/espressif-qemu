@@ -96,6 +96,14 @@ read back in a second all-NOP transaction, GetStatus by NOPs, and its interrupt 
 `-global driver=bramble.lr1121,property=dio9-gpio,value=<pin>`. TX and RX ride the same emu-link
 events as the SX1262. `BRAMBLE_LR_TRACE=1` logs each command it executes.
 
+The built-in SX1262 model drops frames sent on a frequency other than the one it is
+tuned to. With the broker's carrier events on, it also behaves like a receiver that
+needs the preamble: listening on a frame's frequency while its preamble plays (or
+tuning onto it within that window) locks the radio onto the frame, sets the
+preamble and header IRQs until it ends, and only a locked frame is delivered.
+Leaving receive or retuning mid-frame loses it. Carrier sense and CAD are per
+frequency. Each `tx` carries its preamble length so the broker can time the window.
+
 ## The patches
 
 `patches/upstream/` holds one fix that is not ours to keep: the ESP32-S3 SPI

@@ -69,16 +69,17 @@ int emulink_write(const char *s, size_t len)
  * (freq MHz, sf, bw Hz, cr, power dBm). No-op if the link is not connected, so
  * a standalone boot's radio simply never gets txdone and times out. */
 int emulink_send_tx(const uint8_t *payload, unsigned len, int freq_mhz, uint32_t freq_khz,
-                    int sf, int bw_hz, int cr, int power)
+                    int sf, int bw_hz, int cr, int power, int preamble)
 {
     if (!payload || len == 0) {
         return -1;
     }
     g_autofree char *b64 = g_base64_encode(payload, len);
+    g_autofree char *pre = preamble > 0 ? g_strdup_printf(",\"preamble\":%d", preamble) : g_strdup("");
     g_autofree char *line = g_strdup_printf(
         "{\"t\":\"tx\",\"payload\":\"%s\",\"freq\":%d,\"freq_khz\":%u,\"sf\":%d,\"bw\":%d,"
-        "\"cr\":%d,\"power\":%d}\n",
-        b64, freq_mhz, freq_khz, sf, bw_hz, cr, power);
+        "\"cr\":%d,\"power\":%d%s}\n",
+        b64, freq_mhz, freq_khz, sf, bw_hz, cr, power, pre);
     return emulink_write(line, strlen(line));
 }
 

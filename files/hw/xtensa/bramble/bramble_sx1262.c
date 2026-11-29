@@ -148,6 +148,7 @@ struct BrambleSx1262State {
     int tx_cr;             /* SetModulationParams coding rate */
     int tx_power;          /* SetTxParams (0x8E) power, dBm */
     uint8_t tx_len;        /* SetPacketParams (0x8C) payload length */
+    uint16_t tx_preamble;  /* SetPacketParams preamble symbols, sent with each tx */
     uint32_t freq_raw;     /* accumulator for the 4-byte SetRfFrequency value */
 
     /* RX state for the frame CURRENTLY presented to the driver, read back via
@@ -162,6 +163,13 @@ struct BrambleSx1262State {
     QEMUTimer *cad_timer;
     int64_t sense_until_ns;  /* a frame that began while listening: preamble and header IRQs read set */
     int64_t cad_until_ns;    /* anything on the air, or a spurious detection: CAD reports activity */
+    /* Frames on the air by frequency, from carrier events. A radio that is listening on a frame's
+     * frequency while its preamble plays locks onto it and holds until it ends; with carrier events
+     * on, only a locked frame is delivered, as a real receiver needs the preamble to catch one. */
+    struct { uint32_t khz; int64_t preamble_end_ns, end_ns; } air[4];
+    uint32_t lock_khz;
+    int64_t lock_until_ns;
+    bool carrier_seen;
     uint8_t rx_offset;
     uint8_t rssi_raw;      /* GetPacketStatus byte 0: rssi = -raw/2 */
     int8_t snr_raw;        /* GetPacketStatus byte 1: snr = raw/4 */
@@ -339,6 +347,34 @@ static uint32_t bramble_sx1262_khz(const BrambleSx1262State *s)
     return (uint32_t)((double)s->freq_raw * 32000.0 / 33554432.0 + 0.5);
 }
 
+#define SX1262_LOCK_TAIL_NS 50000000LL
+
+/* Lock onto a frame on the current frequency whose preamble is still playing: the radio has just
+ * started listening there, or was already listening when it began. */
+static void bramble_sx1262_try_lock(BrambleSx1262State *s)
+{
+    if (s->mode != SX1262_MODE_RX) {
+        return;
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t khz = bramble_sx1262_khz(s);
+    for (int i = 0; i < ARRAY_SIZE(s->air); i++) {
+        if (s->air[i].khz == khz && now < s->air[i].preamble_end_ns && now < s->air[i].end_ns) {
+            s->lock_khz = khz;
+            /* Held a little past the end: the broker's rx arrives just after it, where a real RX_DONE is on time. */
+            s->lock_until_ns = MAX(s->lock_until_ns, s->air[i].end_ns + SX1262_LOCK_TAIL_NS);
+            s->sense_until_ns = MAX(s->sense_until_ns, s->air[i].end_ns + SX1262_LOCK_TAIL_NS);
+        }
+    }
+}
+
+/* Leaving receive, or moving off the locked frequency, loses the frame being received. */
+static void bramble_sx1262_drop_lock(BrambleSx1262State *s)
+{
+    s->lock_until_ns = 0;
+    s->sense_until_ns = 0;
+}
+
 /* Broker `rx`{payload,rssi,snr,freq}: a frame survived the ether's
  * collision/capture model. Decode + queue it; if nothing is currently latched,
  * present it immediately (RX_DONE + DIO1 edge). The driver's ISR then reads
@@ -357,6 +393,16 @@ static void bramble_sx1262_on_rx(QDict *msg, void *ctx)
     if (qdict_haskey(msg, "freq_khz") && s->freq_raw != 0 &&
         qdict_get_int(msg, "freq_khz") != (int64_t)bramble_sx1262_khz(s)) {
         return;
+    }
+    /* With carrier events on, a frame lands only if the radio caught its preamble; a replay has no carrier. */
+    if (s->carrier_seen && qdict_haskey(msg, "freq_khz") && !qdict_haskey(msg, "replay") &&
+        (s->lock_khz != (uint32_t)qdict_get_int(msg, "freq_khz") ||
+         s->lock_until_ns < qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+        return;
+    }
+    if (s->carrier_seen && !qdict_haskey(msg, "replay")) {
+        s->lock_until_ns = 0;   /* this frame is the one it locked onto: the radio is free again */
+        s->sense_until_ns = 0;
     }
     size_t n = 0;
     g_autofree uint8_t *decoded = qbase64_decode(payload, -1, &n, NULL);
@@ -401,11 +447,38 @@ static void bramble_sx1262_on_rx(QDict *msg, void *ctx)
 static void bramble_sx1262_on_carrier(QDict *msg, void *ctx)
 {
     BrambleSx1262State *s = ctx;
-    int64_t until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + qdict_get_try_int(msg, "ms", 0) * 1000000LL;
-    s->cad_until_ns = MAX(s->cad_until_ns, until);
-    if (!qdict_get_try_int(msg, "spur", 0) && s->mode == SX1262_MODE_RX) {
-        s->sense_until_ns = MAX(s->sense_until_ns, until);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t ms = qdict_get_try_int(msg, "ms", 0);
+    int64_t until = now + ms * 1000000LL;
+    /* A carrier with no frequency (a runner's own pulse) is on whatever the radio is tuned to. */
+    uint32_t khz = qdict_haskey(msg, "freq_khz") ? (uint32_t)qdict_get_int(msg, "freq_khz") : bramble_sx1262_khz(s);
+    bool here = s->freq_raw == 0 || khz == bramble_sx1262_khz(s);
+    if (qdict_get_try_int(msg, "spur", 0)) {
+        s->cad_until_ns = MAX(s->cad_until_ns, until);
+        return;
     }
+    if (here) {
+        s->cad_until_ns = MAX(s->cad_until_ns, until);
+    }
+    if (!qdict_haskey(msg, "freq_khz")) {
+        if (s->mode == SX1262_MODE_RX) {
+            s->sense_until_ns = MAX(s->sense_until_ns, until);
+        }
+        return;
+    }
+    s->carrier_seen = true;
+    /* The preamble window from the broker; without it, the whole frame. */
+    int64_t pre_ms = qdict_haskey(msg, "preamble_ms") ? qdict_get_int(msg, "preamble_ms") : ms;
+    int slot = 0;
+    for (int i = 1; i < ARRAY_SIZE(s->air); i++) {
+        if (s->air[i].end_ns < s->air[slot].end_ns) {
+            slot = i;
+        }
+    }
+    s->air[slot].khz = khz;
+    s->air[slot].preamble_end_ns = now + pre_ms * 1000000LL;
+    s->air[slot].end_ns = until;
+    bramble_sx1262_try_lock(s);
 }
 
 static void bramble_sx1262_cad_done(void *opaque)
@@ -450,6 +523,7 @@ static uint32_t bramble_sx1262_transfer(SSIPeripheral *dev, uint32_t val)
         case SX1262_CMD_SET_FS:  s->mode = SX1262_MODE_FS; break;
         case SX1262_CMD_SET_TX:
             s->mode = SX1262_MODE_TX;
+            bramble_sx1262_drop_lock(s);
             /* The driver has already written the frame (WriteBuffer @0) and
              * latched the length/PHY params in the preceding transactions;
              * SetTx is the "key the channel" trigger. Emit it onto the ether.
@@ -459,11 +533,12 @@ static uint32_t bramble_sx1262_transfer(SSIPeripheral *dev, uint32_t val)
             if (s->tx_len > 0) {
                 emulink_send_tx(s->buffer, s->tx_len, s->tx_freq_mhz, bramble_sx1262_khz(s),
                                         s->tx_sf, s->tx_bw_hz, s->tx_cr,
-                                        s->tx_power);
+                                        s->tx_power, s->tx_preamble);
             }
             break;
         case SX1262_CMD_SET_RX:
             s->mode = SX1262_MODE_RX;
+            bramble_sx1262_try_lock(s);
             RX_TRACE("SetRx: listening, fifo=%d", s->rx_fifo_count);
             /* Re-arm RX: hand over a frame that arrived while the guest was not
              * yet listening, or re-raise a pending one the driver cleared
@@ -480,6 +555,7 @@ static uint32_t bramble_sx1262_transfer(SSIPeripheral *dev, uint32_t val)
         case SX1262_CMD_SET_STANDBY:
             RX_TRACE("SetStandby/Sleep: leaving RX, fifo=%d", s->rx_fifo_count);
             s->mode = SX1262_MODE_STDBY_RC;
+            bramble_sx1262_drop_lock(s);
             break;
         default:
             break;
@@ -604,6 +680,10 @@ static uint32_t bramble_sx1262_transfer(SSIPeripheral *dev, uint32_t val)
             s->freq_raw |= in;
             s->tx_freq_mhz =
                 (int)(((double)s->freq_raw * 32.0 / 33554432.0) + 0.5);
+            if (s->lock_khz != bramble_sx1262_khz(s)) {
+                bramble_sx1262_drop_lock(s);
+            }
+            bramble_sx1262_try_lock(s);
         }
         break;
     case SX1262_CMD_SET_MOD_PARAMS:
@@ -620,8 +700,12 @@ static uint32_t bramble_sx1262_transfer(SSIPeripheral *dev, uint32_t val)
         }
         break;
     case SX1262_CMD_SET_PKT_PARAMS:
-        /* [preH][preL][hdr][payload_len][crc][iq]: latch the TX length. */
-        if (idx == 4) {
+        /* [preH][preL][hdr][payload_len][crc][iq]: latch the preamble and TX length. */
+        if (idx == 1) {
+            s->tx_preamble = (uint16_t)in << 8;
+        } else if (idx == 2) {
+            s->tx_preamble |= in;
+        } else if (idx == 4) {
             s->tx_len = in;
         }
         break;
