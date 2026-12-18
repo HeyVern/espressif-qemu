@@ -130,11 +130,12 @@ Two things to know before touching the machine patches:
   addresses NACK immediately. `bramble.oled` attaches a real SSD1306 controller
   on I2C0 for display-enabled firmware.
 
-## Optional SX1262 chip library
+## SX1262 chip library
 
-The built-in SX1262 model is the default. An optional MIT-licensed chip library
-provides additional modem settings, receive timing, IRQ diagnostics and fault
-injection. Its source, tests, license and pinned revision are under
+`bramble.sx1262` is a thin SPI device around an MIT-licensed chip library, the
+only SX1262 model. It covers modem settings, receive timing (including the header
+CRC flag RadioLib reads from 0x076B), CAD, IRQ diagnostics and fault injection.
+Its source, tests, license and pinned revision are under
 `files/hw/xtensa/bramble/virtual-sx1262/`.
 
 Build and verify the library with a C++17 compiler:
@@ -142,13 +143,13 @@ Build and verify the library with a C++17 compiler:
     STRICT=1 scripts/build-radio.sh test
     scripts/build-radio.sh shared
 
-Select it explicitly on any machine using `bramble.sx1262`:
+Release archives include the library beside the emulator, and the device loads it
+from the emulator's own directory. To use another build:
 
     -global driver=bramble.sx1262,property=chip-library,value=/absolute/path/libvirtualsx1262.so
 
-Release archives include the library beside the emulator. No library is loaded
-unless `chip-library` is set. Missing symbols, an unreadable library, or an ABI
-other than the pinned 1.9 fail startup with an error. The LR1121 uses its existing
+Missing symbols, an unreadable library, or an ABI other than the pinned 1.9 fail
+startup with an error. The LR1121 uses its existing
 model independently.
 
 Additional properties on `bramble.sx1262`:
